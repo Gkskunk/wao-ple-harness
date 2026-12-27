@@ -41,7 +41,13 @@ Local dev needs a model route per kit `docs/models.md` (local proxy for a
 switch `model_api` in `submission.yaml` to the sponsored target before
 committing). No API keys in this repo; Stage 2 keys are evaluator-injected.
 
-## Status (2026-12-26)
-Scaffold + checker tests verified locally. NOT yet: kit check, dev-set
-artifacts, cross-model runs, figures, GitHub push, Kaggle writeup submit.
+## Status (2026-12-27)
+Model target: `google-cloud/gemini-3.8-flash` (Greg chose Gemini Dec 27;
+Flash for score-cost Pareto; serve.py already Gemini-compatible:
+reasoning_effort=high, no Claude cache marks). Repo:
+https://github.com/Gkskunk/wao-ple-harness (Gemini switch pushed Dec 27).
+Checker tests 12/12 + local seeded eval 10/10 (8/8 seeded bad caught,
+self-check baseline 0/8; synthetic, not dev scores). NOT yet: kit check /
+dev-set artifacts (needs Docker+uv + funded model route; no spend
+authorized), cross-model runs, final fig2/fig3 from dev data, Kaggle submit.
 See `../PACKET.md`.
