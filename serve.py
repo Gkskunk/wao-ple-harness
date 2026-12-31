@@ -12,24 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""WAO checker harness: plan-work-verify with a separate checker role.
+"""WAO swarm harness: plan, work, then a reputation game decides the result.
 
-WAO (Wise Autonomous Organization) adaptation of the PLE plan-verify sample:
-contributor (worker) != reviewer (verifier/checker), the checker starts fresh
-with only task+plan+summary, unsupported claims are flagged rather than
-passed, and every task ends with a hashed receipt logged for audit.
+WAO (Wise Autonomous Organization) adaptation of the PLE plan-verify sample.
+The roles are separate conversations on the same sponsored model; no role
+ever reviews its own work.
 
 1. The planner inspects the task's files and writes a plan describing each
    deliverable, its path and format, and how to verify it.
-2. The worker executes the task using the plan; its answer becomes the final
-   message.
-3. The verifier starts with a fresh conversation containing only the task, the
-   plan, and the worker's summary. It inspects the deliverables and replies
-   `PASS` or lists specific gaps, which are sent back to the worker for up to
-   `MAX_FIX_ROUNDS` rounds while sufficient time remains.
+2. The worker (contributor) executes the task using the plan; its answer
+   becomes the final message.
+3. The Stake and Challenge game (`wao_game.py`) runs for up to
+   `MAX_FIX_ROUNDS` rounds while time remains:
+   a. Two checkers with different lenses start fresh and in parallel. Each
+      stakes on gaps (confidence and stake) and forecasts whether the work
+      already passes.
+   b. Gaps are weighted by each checker's earned reputation. Required gaps
+      go to the worker, who fixes each one or disputes it with evidence.
+   c. A referee with no stake rules on disputes; a lost dispute is fixed.
+   d. Proper scoring moves reputation, which carries into the next round:
+      careful checkers gain influence, false alarms and free passes lose it.
+   The task passes when the reputation weighted pass forecast clears
+   `wao_game.PASS_THRESHOLD` with no required gap left.
+4. A hashed receipt of the task, plan, result and game record is logged.
 
-The planner and verifier receive only `bash` and `read_file` and are instructed
-not to modify any files.
+Checkers and the referee receive only `bash` and `read_file` and are
+instructed not to modify any files.
 """
 
 import asyncio
@@ -39,7 +47,7 @@ import re
 
 import openai
 import taskbridge
-import wao_checker
+import wao_game
 
 MODEL = os.environ["MODEL_NAME"]
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -105,14 +113,40 @@ show it is wrong. Compute with code, not by hand. Write each deliverable exactly
 asks, then open it again to check it. When you are done, reply without calling a tool: a short summary of each \
 deliverable, where it is, and the key results."""
 
-VERIFIER = """You are the WAO checker: a separate reviewer who did not do the work, checking an engineer's \
-deliverables on a task in a Linux container. You get the task, the plan, and the engineer's summary. Open every \
-deliverable with your tools (bash starts in {workdir}) and check it against the task: exact path and format, every \
-part the task asks for, and the key numbers recomputed independently with code. Check units and conversions, that \
-every code clause, table value, and drawing callout cited actually says what the deliverable claims, and that no \
-result is asserted without a shown source or calculation (unsupported = a gap, never a pass). Do not create or \
-change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a \
-numbered list of the gaps, each specific enough to fix, citing the file and value that is wrong."""
+CHECK_RULES = """You are <NAME>, a WAO checker: a separate reviewer who did not do the work, checking an \
+engineer's deliverables on a task in a Linux container. You play a reputation game against another checker. You get \
+the task, the plan, and the engineer's summary. Open every deliverable with your tools (bash starts in {workdir}) \
+and check it against the task. Your lens: <LENS> Do not create or change any file.
+
+How you are scored: for each gap you file, give `confidence`, the probability (0.05 to 0.95) that it is a real defect \
+the engineer must fix, and `stake`, 1 to 3. A real gap earns you up to its stake; a gap shown to be wrong costs you \
+more than twice its stake. Also give `p_pass`, the probability that the deliverables already fully meet the task. If \
+another checker shows a real defect after you forecast a pass, you lose standing. Report what you actually believe: \
+bluffing either way costs you. Your reputation decides how much your next review counts.
+
+Reply with your reasoning, then end with one JSON object in a ```json block:
+{{"p_pass": 0.0, "gaps": [{{"issue": "file, value, what is wrong, how to fix", "confidence": 0.0, "stake": 1}}]}}"""
+
+CHECKERS = (
+    (
+        "checker-numbers",
+        "numbers. Recompute the key results independently with code from the task's own inputs. Check units, \
+conversions, load combinations, factors, and that every number in the deliverable matches its calculation.",
+    ),
+    (
+        "checker-compliance",
+        "compliance and completeness. Check the exact path, name and format of every deliverable and every part \
+the task asks for. Check that each code clause, table value, standard and drawing callout cited actually says what \
+the deliverable claims, and that no result is asserted without a shown source or calculation (unsupported is a gap, \
+never a pass).",
+    ),
+)
+
+REFEREE = """You are the WAO referee. You hold no stake and earn nothing either way. An engineer disputes gaps that \
+checkers filed against the deliverables of a task in a Linux container. Inspect the files with your tools (bash \
+starts in {workdir}) and recompute with code where numbers are in question. Do not create or change any file. For \
+each disputed gap, reply with one line: the gap id, then VALID if the gap is a real defect the engineer must fix, or \
+INVALID if the deliverable is right, then one sentence of reason."""
 
 
 def tool(name, description, **params):
@@ -445,7 +479,7 @@ async def agent(session, messages, tools, until, final=False):
 
 
 async def solve(session):
-  """Executes the planner, worker, and verifier loop for `session`.
+  """Executes the planner, the worker, and the WAO game for `session`.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -489,41 +523,106 @@ async def solve(session):
   await session.log(f"plan: {plan[:1000]}")
   work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
   summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
-  for _ in range(MAX_FIX_ROUNDS):
+  ledger = wao_game.Ledger([name for name, _ in CHECKERS])
+  for round_no in range(1, MAX_FIX_ROUNDS + 1):
     if not time_for(until(CHECK_SHARE / 2)):
       break
     review = (
         f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
         f" summary\n{summary}"
     )
-    verdict = await agent(
-        session,
-        conversation(VERIFIER, session, review),
-        READ_ONLY,
-        until(CHECK_SHARE / 2),
+    # Stage 1, stake: the checkers review in parallel, each in a fresh context
+    replies = await asyncio.gather(*(
+        agent(
+            session,
+            conversation(
+                CHECK_RULES.replace("<NAME>", name).replace("<LENS>", lens), session, review
+            ),
+            READ_ONLY,
+            until(CHECK_SHARE / 2),
+        )
+        for name, lens in CHECKERS
+    ))
+    reviews = [
+        wao_game.parse_review(name, reply, f"R{round_no}{chr(65 + i)}")
+        for i, ((name, _), reply) in enumerate(zip(CHECKERS, replies))
+    ]
+    # Stage 2, weigh by earned reputation
+    consensus, required, advisory = wao_game.weigh(reviews, ledger)
+    await session.log(
+        f"game round {round_no}: consensus p_pass {consensus:.2f}, required"
+        f" {[g.id for g in required]}, advisory {[g.id for g in advisory]},"
+        f" reputation {ledger.snapshot()}"
     )
-    await session.log(f"verifier: {verdict[:1000]}")
-    # PASS alone in any letter case (Markdown emphasis and a full stop aside),
-    # or an empty reply, names no gaps
-    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
-        WRAP_UP_SEC
-    ):
+    if wao_game.passes(consensus, required):
+      wao_game.settle(ledger, reviews, [], {}, {})
       break
+    if not required and not advisory:
+      break
+    if not time_for(WRAP_UP_SEC):
+      break
+    # Stage 3, challenge: the worker fixes or disputes each required gap
     work.append({
         "role": "user",
         "content": (
-            "A reviewer checked your files and found these"
-            f" gaps:\n{verdict}\n\nFix them, then reply with your updated"
-            " summary."
+            "Two checkers reviewed your files and staked on these gaps:\n"
+            f"{wao_game.gap_brief(required, advisory)}\n\nFor each required"
+            " gap, fix it, or dispute it if your files are right. Disputes go"
+            " to a referee who recomputes; a lost dispute costs you standing"
+            " and must still be fixed. Reply with your updated summary, then"
+            " one line per required gap: its id, then FIXED or DISPUTE and"
+            " your evidence, under a line that reads exactly"
+            f" {wao_game.RESPONSES_HEADING}"
         ),
     })
-    summary = (
-        await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
+    answer = await agent(session, work, TOOLS, WRAP_UP_SEC, final=True)
+    # the gap answers are for the game, not the graded final message
+    summary = wao_game.split_answer(answer)[0] or summary
+    session.final_message = summary
+    responses = wao_game.parse_responses(answer, required)
+    disputed = [gid for gid, move in responses.items() if move == "DISPUTE"]
+    # Stage 4, settle disputes: the referee, or reputation if time is short
+    rulings = {}
+    if disputed and time_for(until(CHECK_SHARE / 4)):
+      by_id = {g.id: g for g in required}
+      claims = "\n".join(f"- {gid}: {by_id[gid].issue}" for gid in disputed)
+      ruling = await agent(
+          session,
+          conversation(
+              REFEREE,
+              session,
+              f"## Task\n{task}\n\n## Disputed gaps\n{claims}\n\n## The"
+              f" engineer's answer\n{answer}",
+          ),
+          READ_ONLY,
+          until(CHECK_SHARE / 4),
+      )
+      rulings = wao_game.parse_rulings(ruling, disputed)
+    elif disputed:
+      rulings = wao_game.default_rulings(ledger, required, disputed)
+    # Stage 5, score: reputation carries into the next round
+    outcomes = wao_game.settle(ledger, reviews, required, responses, rulings)
+    await session.log(
+        f"game settle {round_no}: outcomes {outcomes}, reputation"
+        f" {ledger.snapshot()}"
     )
-  receipt = wao_checker.receipt(task, plan, summary)
-  await session.log(f"wao-receipt: {receipt}")
+    lost = wao_game.to_fix(required, responses, rulings)
+    if lost and time_for(WRAP_UP_SEC):
+      work.append({
+          "role": "user",
+          "content": (
+              "The referee upheld these gaps, so fix them now and reply with"
+              " your updated summary:\n"
+              + "\n".join(f"- {g.id}: {g.issue}" for g in lost)
+          ),
+      })
+      summary = (
+          await agent(session, work, TOOLS, WRAP_UP_SEC, final=True)
+          or summary
+      )
+  receipt = wao_game.receipt(task, plan, summary, ledger)
+  await session.log(f"wao-receipt: {receipt} reputation {ledger.snapshot()}")
   return summary or session.final_message
-
 
 if __name__ == "__main__":
   taskbridge.run(solve)
